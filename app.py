@@ -202,7 +202,7 @@ def tampil_df(df):
     )
 
 
-VERSI_APP = "v9 · 8 Okt 2026"
+VERSI_APP = "v10 · 26 Okt 2026"
 perlu_rerun = []         # diisi bila ada slot upload yang berubah pada run ini
 
 
@@ -287,7 +287,7 @@ def uploader_grup(label, jenis, allowed_types=("xls", "xlsx")):
     # File yang ULP-nya tidak dikenali dari nama/isi: pengguna memilih sendiri
     for bk in PERLU_MANUAL.get(jenis, []):
         st.selectbox(f"ULP untuk file “{bk.name}”", [PILIH_KOSONG] + [u["nama"] for u in TARGET_ULP],
-                     key=f"pilih_{jenis}_{bk.name}")
+                     key=f"pilih_{jenis}_{bk.urut}_{bk.name}")
     return baru
 
 
@@ -323,10 +323,10 @@ def bulan_dari_nama_file(nama):
     for alias in sorted(ALIAS_BULAN, key=len, reverse=True):
         if re.search(rf"(?<![A-Z]){alias}(?![A-Z])", s):
             return ALIAS_BULAN[alias]
-    m = re.search(r"(?<!\d)(0[1-9]|1[0-2])[-_. ]?20\d{2}(?!\d)", s)
+    m = re.search(r"(?<!\d)(?<!\d[-_. ])(0[1-9]|1[0-2])[-_. ]?20\d{2}(?!\d)", s)
     if m:
         return int(m.group(1))
-    m = re.search(r"(?<!\d)20\d{2}[-_. ]?(0[1-9]|1[0-2])(?!\d)", s)
+    m = re.search(r"(?<!\d)20\d{2}[-_. ]?(0[1-9]|1[0-2])(?!\d)(?![-_. ]\d)", s)
     if m:
         return int(m.group(1))
     return None
@@ -521,17 +521,77 @@ def parse_kinerja(b):
 
 
 @st.cache_data(show_spinner=False)
-def parse_saldo_akhir(b):
-    """File PAL/TS -> (lembar, rupiah) = baris 119 (berjalan) + baris 120 (tunggakan)."""
-    df = _baca(b)
+def _teks(v):
+    return re.sub(r"\s+", " ", str(v)).strip().upper() if pd.notna(v) else ""
 
+
+def parse_saldo_akhir(b):
+    """
+    File PAL/TS (Laporan TUL IV-04 per golongan) -> (lembar, rupiah).
+
+    Dibaca berdasarkan label, bukan posisi sel:
+      * baris header berisi golongan UMUM / TNI/POLRI / INS VERTIKAL / PEMDA / BUMN / JUMLAH,
+        dengan sub-header 'Lbr' dan 'Rp' di bawahnya;
+      * blok 'SALDO AKHIR', lalu baris pertama di bawahnya yang berlabel 'Rekening Berjalan'
+        dan 'Rekening Tunggakan'.
+    Yang dijumlahkan: golongan UMUM + PEMDA + BUMN (TNI/POLRI dan INS VERTIKAL tidak ikut),
+    sama dengan aturan sebelumnya.
+    """
+    df = _baca(b)
+    nb, nk = df.shape
+    sel = [[_teks(df.iat[r, c]) for c in range(nk)] for r in range(nb)]
+
+    # 1) Baris header golongan
+    brs_gol = next((r for r in range(min(40, nb))
+                    if {"UMUM", "PEMDA", "BUMN"} <= set(sel[r])), None)
+    if brs_gol is None:
+        return _parse_saldo_akhir_lama(df)
+    awal_gol = sorted((c, sel[brs_gol][c]) for c in range(nk) if sel[brs_gol][c])
+
+    # 2) Kolom Lbr & Rp tiap golongan (sub-header di 1-2 baris bawahnya)
+    kol = {}
+    for i, (c0, nama) in enumerate(awal_gol):
+        c1 = awal_gol[i + 1][0] if i + 1 < len(awal_gol) else nk
+        for r in range(brs_gol + 1, min(brs_gol + 3, nb)):
+            for c in range(c0, c1):
+                t = sel[r][c].rstrip(".")
+                if t == "LBR":
+                    kol.setdefault((nama, "lbr"), c)
+                elif t == "RP":
+                    kol.setdefault((nama, "rp"), c)
+
+    # 3) Baris 'Rekening Berjalan' & 'Rekening Tunggakan' di bawah 'SALDO AKHIR'
+    brs_akhir = next((r for r in range(nb) if any("SALDO AKHIR" in t for t in sel[r])), None)
+    if brs_akhir is None:
+        raise ValueError("Label 'SALDO AKHIR' tidak ditemukan.")
+    baris = []
+    for label in ("REKENING BERJALAN", "REKENING TUNGGAKAN"):
+        r = next((r for r in range(brs_akhir + 1, nb) if any(label in t for t in sel[r])), None)
+        if r is None:
+            raise ValueError(f"Label '{label.title()}' di bawah 'SALDO AKHIR' tidak ditemukan.")
+        baris.append(r)
+
+    lembar = rupiah = 0.0
+    for gol in ("UMUM", "PEMDA", "BUMN"):
+        for jenis in ("lbr", "rp"):
+            if (gol, jenis) not in kol:
+                raise ValueError(f"Kolom {jenis.title()} golongan {gol} tidak ditemukan.")
+        for r in baris:
+            lembar += angka(df.iat[r, kol[(gol, "lbr")]])
+            rupiah += angka(df.iat[r, kol[(gol, "rp")]])
+    return lembar, rupiah
+
+
+def _parse_saldo_akhir_lama(df):
+    """Format lama (sheet VI-04): baris 119-120, Umum I+J/K+L, Pemda X/Z, BUMN AB/AD."""
     def v(r, c):
         return angka(df.iat[r, c]) if r < len(df) and c < df.shape[1] else 0.0
-
-    # Lembar: Umum I+J, Pemda X, BUMN AB  |  Rupiah: Umum K+L, Pemda Z, BUMN AD
     lembar = sum(v(r, c) for r in (118, 119) for c in (8, 9, 23, 27))
     rupiah = sum(v(r, c) for r in (118, 119) for c in (10, 11, 25, 29))
     return lembar, rupiah
+
+
+parse_saldo_akhir = st.cache_data(show_spinner=False)(parse_saldo_akhir)
 
 
 @st.cache_data(show_spinner=False)
@@ -560,23 +620,33 @@ def parse_baris_21(b, kata_baris, kata_kolom, kolom_default):
 
 
 def parse_prr_tunai(b):
-    return parse_baris_21(b, "PELUNASAN", ("GAB",), 5)             # F4
+    """Format baru: jumlah kolom 'RP PRR' (sama dengan Eks PRR Tunai). Format lama: baris 2.1, kolom GAB."""
+    nilai = _jumlah_rp_prr(b)
+    return nilai if nilai is not None else parse_baris_21(b, "PELUNASAN", ("GAB",), 5)
 
 
 def parse_cicilan(b):
-    return parse_baris_21(b, "CICILAN", ("RUPIAH", "TOTAL"), 4)    # E4
+    """Baris '2.1 Pelunasan Cicilan PRR' (atau '... PRR Hapus' untuk Eks PRR), kolom 'RUPIAH'."""
+    return parse_baris_21(b, "CICILAN", ("RUPIAH",), 4)
 
 
 @st.cache_data(show_spinner=False)
+def _jumlah_rp_prr(b):
+    """Jumlah kolom berlabel 'RP PRR' (baris total/grand total diabaikan); None bila kolom tidak ada."""
+    df = _baca(b)
+    for i in range(min(20, len(df))):
+        for c in range(df.shape[1]):
+            if re.sub(r"[\s_]+", " ", _teks(df.iat[i, c])) == "RP PRR":
+                data = df.iloc[i + 1:]
+                bukan_total = ~data.apply(lambda r: any("TOTAL" in _teks(x) for x in r), axis=1)
+                return float(pd.to_numeric(data.loc[bukan_total].iloc[:, c], errors="coerce").sum())
+    return None
+
+
 def parse_eks_prr_tunai(b):
     """Jumlahkan kolom 'RP PRR' (file boleh kosong)."""
-    df = _baca(b)
-    for i in range(min(15, len(df))):
-        for c in range(df.shape[1]):
-            label = str(df.iat[i, c]).upper().replace("_", " ")
-            if pd.notna(df.iat[i, c]) and "RP" in label and "PRR" in label:
-                return float(pd.to_numeric(df.iloc[i + 1:, c], errors="coerce").sum())
-    return 0.0
+    nilai = _jumlah_rp_prr(b)
+    return nilai if nilai is not None else 0.0
 
 
 @st.cache_data(show_spinner=False)
@@ -647,11 +717,12 @@ NAMA_KE_ID = {u["nama"]: u["id"] for u in TARGET_ULP}
 for jenis in JENIS_PER_ULP:
     tab_asal = 4 if jenis in ("pal", "ts") else 5
     hasil_peta, PERLU_MANUAL[jenis] = {}, []
-    for bk in st.session_state.get("_berkas_grp_" + jenis) or []:
+    for urut, bk in enumerate(st.session_state.get("_berkas_grp_" + jenis) or []):
+        bk.urut = urut                      # nama file bisa sama persis -> pakai urutan
         uid = deteksi_ulp(bk.name, bk.getvalue())
         if uid is None:
             PERLU_MANUAL[jenis].append(bk)
-            uid = NAMA_KE_ID.get(st.session_state.get(f"pilih_{jenis}_{bk.name}"))
+            uid = NAMA_KE_ID.get(st.session_state.get(f"pilih_{jenis}_{bk.urut}_{bk.name}"))
             if uid is None:
                 peringatan.append((tab_asal, f"ULP untuk file **{bk.name}** tidak dikenali dari nama maupun "
                                              "isinya. Pilih ULP-nya pada kotak pilihan di bawah slot upload."))
@@ -706,8 +777,10 @@ for u in TARGET_ULP:
 semua_key = [K_CLOSING] + [k(j, u) for j in JENIS_PER_ULP for u in TARGET_ULP] + [K_TS_PRABAYAR, K_KINERJA]
 bulan_terdeteksi, sumber_deteksi = closing["bulan"], "isi file Data Closing"
 if bulan_terdeteksi is None:
-    for key in semua_key:
-        f = file_di(key)
+    kandidat = [file_di(key) for key in semua_key[:1]] \
+        + [bk for j in JENIS_PER_ULP for bk in (st.session_state.get("_berkas_grp_" + j) or [])] \
+        + [file_di(key) for key in semua_key[1:]]
+    for f in kandidat:
         if f is not None:
             m = bulan_dari_nama_file(f.name)
             if m:
@@ -986,8 +1059,9 @@ with tab3:
 with tab4:
     st.markdown(f"### 📂 Upload File PAL & TS — {PERIODE} (10 File)")
     st.caption("Pilih atau seret **kelima file ULP sekaligus** ke tiap slot; sistem mengenali ULP dari nama "
-               "file (nama/kode unit) atau isinya. Sistem mengambil Baris 119 (*Rekening Berjalan*) dan Baris 120 "
-               "(*Rekening Tunggakan*) untuk kolom Umum, Pemda, dan BUMN.")
+               "file (nama/kode unit) atau isinya, bila tidak dikenali pilih ULP-nya secara manual. Dari blok "
+               "*SALDO AKHIR* diambil baris *Rekening Berjalan* dan *Rekening Tunggakan*, golongan Umum + Pemda + "
+               "BUMN (kolom Lbr dan Rp), dicari berdasarkan label sehingga tidak bergantung posisi sel.")
     kiri, kanan = st.columns(2)
     with kiri:
         st.markdown("##### 📁 File PAL (5 ULP)")
@@ -1056,15 +1130,16 @@ with tab5:
 
     with sub1:
         st.markdown("#### 📂 Upload Data PELUNASAN PRR (10 File)")
-        st.caption("**TUNAI**: baris `2.1 PELUNASAN`, kolom `GAB` (F4). "
-                   "**CICILAN**: baris `2.1 Pelunasan Cicilan PRR`, kolom `RUPIAH Total` (E4).")
+        st.caption("**TUNAI**: jumlah seluruh kolom `RP PRR`. "
+                   "**CICILAN**: baris `2.1 Pelunasan Cicilan PRR`, kolom `RUPIAH`.")
         dua_kolom_upload("PRR", "prr_tunai", "prr_cicilan")
         st.markdown("##### Rekap Pelunasan PRR")
         rekap({"Pelunasan Tunai (Rp)": "prr_tunai", "Pelunasan Cicilan (Rp)": "prr_cicilan", "Total PRR (Rp)": "prr"})
 
     with sub2:
         st.markdown("#### 📂 Upload Data PELUNASAN EKS PRR (10 File)")
-        st.caption("**TUNAI**: jumlah kolom `RP PRR` (bila berisi data). **CICILAN**: posisi sama dengan cicilan PRR.")
+        st.caption("**TUNAI**: jumlah seluruh kolom `RP PRR` (format sama dengan PRR Tunai). "
+                   "**CICILAN**: baris `2.1 Pelunasan Cicilan PRR Hapus`, kolom `RUPIAH`.")
         dua_kolom_upload("Eks PRR", "eks_tunai", "eks_cicilan")
         st.markdown("##### Rekap Pelunasan Eks PRR")
         rekap({"Eks PRR Tunai (Rp)": "eks_tunai", "Eks PRR Cicilan (Rp)": "eks_cicilan", "Total Eks PRR (Rp)": "eks"})
