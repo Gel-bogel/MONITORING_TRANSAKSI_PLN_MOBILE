@@ -202,7 +202,7 @@ def tampil_df(df):
     )
 
 
-VERSI_APP = "v10 · 26 Okt 2026"
+VERSI_APP = "v12 · 11 Nov 2026"
 perlu_rerun = []         # diisi bila ada slot upload yang berubah pada run ini
 
 
@@ -848,7 +848,7 @@ def pct_realisasi(pct_capaian):
 
 
 TARGET_HAPUS_PRR = 100.0
-REAL_HAPUS_PRR = 109.86      # realisasi Penghapusan PRR (nilai tetap)
+REAL_HAPUS_PRR = 110.0       # realisasi Penghapusan PRR (nilai tetap)
 
 
 def evaluasi(nama, t_saldo, r_saldo, t_pel, r_pel):
@@ -882,7 +882,8 @@ cash_in = [
     evaluasi(u["nama"], u["t_total"], rata[u["id"]], target_pel.get(u["id"], 0.0), pelunasan[u["id"]]["akumulasi"])
     for u in TARGET_ULP
 ]
-for peringkat, e in enumerate(sorted(cash_in, key=lambda e: e["pencapaian"], reverse=True), start=1):
+# Skor seri: urut berdasarkan realisasi pelunasan (Rp) terbesar
+for peringkat, e in enumerate(sorted(cash_in, key=lambda e: (round(e["pencapaian"], 6), e["r_pel"]), reverse=True), start=1):
     e["rank"] = peringkat
 cash_in.append(evaluasi(
     "MEDAN UTARA",
